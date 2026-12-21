@@ -1,0 +1,38 @@
+mimetypes: add UTF-8 charset to text/plain responses
+
+Chrome and other clients default text/plain responses without a charset
+to the local code page (GBK or Windows-1252), so UTF-8 changelog.txt
+files show as mojibake. Add charset=utf-8 to the text/plain MIME entries.
+
+This assumes text/plain files are UTF-8, which is the default on
+OpenWrt/Linux.
+---
+
+--- a/mimetypes.h
++++ b/mimetypes.h
+@@ -26,8 +26,8 @@
+ 
+ static const struct mimetype uh_mime_types[] = {
+ 
+-	{ "txt",     "text/plain" },
+-	{ "log",     "text/plain" },
++	{ "txt",     "text/plain; charset=utf-8" },
++	{ "log",     "text/plain; charset=utf-8" },
+ 	{ "js",      "text/javascript" },
+ 	{ "css",     "text/css" },
+ 	{ "htm",     "text/html" },
+@@ -86,10 +86,10 @@
+ 	{ "ts",      "video/mp2t" },
+ 	{ "m3u8",    "application/vnd.apple.mpegurl" },
+ 
+-	{ "README",  "text/plain" },
+-	{ "log",     "text/plain" },
+-	{ "cfg",     "text/plain" },
+-	{ "conf",    "text/plain" },
++	{ "README",  "text/plain; charset=utf-8" },
++	{ "log",     "text/plain; charset=utf-8" },
++	{ "cfg",     "text/plain; charset=utf-8" },
++	{ "conf",    "text/plain; charset=utf-8" },
+ 
+ 	{ "pac",      "application/x-ns-proxy-autoconfig" },
+ 	{ "wpad.dat", "application/x-ns-proxy-autoconfig" },
