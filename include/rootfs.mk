@@ -98,7 +98,7 @@ define prepare_rootfs
 	rm -f $(1)/var/lock/*.lock
 	rm -rf $(1)/boot
 	@( \
-		BT="$${FW_BUILD_TIME:-$$(date '+%Y-%m-%d %H:%M:%S')}"; \
+		BT="$${FW_BUILD_TIME:-$$(env -u TZ date '+%Y-%m-%d %H:%M:%S')}"; \
 		STAMP="$$(printf '%s' "$$BT" | sed 's/[- :]//g; s/\(........\)\(......\)/\1-\2/')"; \
 		FH="$$( ( cat $(1)/usr/lib/opkg/status 2>/dev/null; find $(1) -type f -printf '%P %s\n' 2>/dev/null | sort; printf '%s\n' "$$BT" ) | sha256sum | cut -c1-8 )"; \
 		BID="$${STAMP}-$${FH}"; \
