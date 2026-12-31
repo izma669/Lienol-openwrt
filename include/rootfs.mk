@@ -97,6 +97,15 @@ define prepare_rootfs
 	rm -f $(1)/usr/lib/opkg/info/*.postinst*
 	rm -f $(1)/var/lock/*.lock
 	rm -rf $(1)/boot
+	@( \
+		BT="$${FW_BUILD_TIME:-$$(date '+%Y-%m-%d %H:%M:%S')}"; \
+		STAMP="$$(printf '%s' "$$BT" | sed 's/[- :]//g; s/\(........\)\(......\)/\1-\2/')"; \
+		FH="$$( ( cat $(1)/usr/lib/opkg/status 2>/dev/null; find $(1) -type f -printf '%P %s\n' 2>/dev/null | sort; printf '%s\n' "$$BT" ) | sha256sum | cut -c1-8 )"; \
+		BID="$${STAMP}-$${FH}"; \
+		printf '%s\n' "$$BT" > $(1)/etc/fw_build_time; \
+		printf '%s\n' "$$BID" > $(1)/etc/fw_build_id; \
+		echo "Firmware build stamp: $$BT (ID: $$BID)"; \
+	)
 	$(call clean_ipkg,$(1))
 	$(call mklibs,$(1))
 endef
