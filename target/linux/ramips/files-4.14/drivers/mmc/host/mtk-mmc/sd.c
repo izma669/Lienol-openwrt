@@ -446,14 +446,14 @@ static void msdc_tasklet_card(struct work_struct *work)
 
 	if (change && !host->suspend) {
 		if (inserted)
-			host->mmc->f_max = HOST_MAX_MCLK;  // work around
+			host->mmc->f_max = host->f_max_dt ? host->f_max_dt : HOST_MAX_MCLK;  // work around
 		mmc_detect_change(host->mmc, msecs_to_jiffies(20));
 	}
 #else  /* Make sure: handle the last interrupt */
 	host->card_inserted = inserted;
 
 	if (!host->suspend) {
-		host->mmc->f_max = HOST_MAX_MCLK;
+		host->mmc->f_max = host->f_max_dt ? host->f_max_dt : HOST_MAX_MCLK;
 		mmc_detect_change(host->mmc, msecs_to_jiffies(20));
 	}
 
@@ -2240,6 +2240,16 @@ static int msdc_drv_probe(struct platform_device *pdev)
 	mmc->ocr_avail  = MSDC_OCR_AVAIL;
 
 	mmc->caps   = MMC_CAP_MMC_HIGHSPEED | MMC_CAP_SD_HIGHSPEED;
+	{
+		u32 max_freq = 0;
+		if (!of_property_read_u32(pdev->dev.of_node, "max-frequency", &max_freq) &&
+		    max_freq > 0 && max_freq < HOST_MAX_MCLK) {
+			mmc->f_max = max_freq;
+			if (max_freq <= 25000000)
+				mmc->caps &= ~(MMC_CAP_MMC_HIGHSPEED | MMC_CAP_SD_HIGHSPEED);
+			dev_info(&pdev->dev, "limiting SD/MMC clock to %u Hz via DT max-frequency\n", max_freq);
+		}
+	}
 
 	//TODO: read this as bus-width from dt (via mmc_of_parse)
 	mmc->caps  |= MMC_CAP_4_BIT_DATA;
@@ -2260,6 +2270,7 @@ static int msdc_drv_probe(struct platform_device *pdev)
 	host = mmc_priv(mmc);
 	host->hw        = hw;
 	host->mmc       = mmc;
+	host->f_max_dt  = mmc->f_max;
 	host->id        = pdev->id;
 	if (host->id < 0 || host->id >= 4)
 		host->id = 0;

@@ -902,6 +902,7 @@ struct msdc_dma {
 
 struct msdc_host {
 	struct msdc_hw              *hw;
+	u32                         f_max_dt;
 
 	struct mmc_host             *mmc;           /* mmc structure */
 	struct mmc_command          *cmd;
