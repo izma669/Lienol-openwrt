@@ -36,7 +36,7 @@ endef
 define Package/logd
   SECTION:=base
   CATEGORY:=Base system
-  DEPENDS:=+libubox +libubus +libblobmsg-json +USE_GLIBC:librt
+  DEPENDS:=+libubox +libubus +libblobmsg-json +USE_GLIBC:librt @!PACKAGE_syslog-ng
   TITLE:=OpenWrt system log implementation
 endef
 
