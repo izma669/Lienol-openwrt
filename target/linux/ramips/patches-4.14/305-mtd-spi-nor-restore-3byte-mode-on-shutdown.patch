@@ -1,0 +1,142 @@
+From: OpenWrt MT7621 warm-reboot fix
+Subject: mtd: spi-nor: exit 4-byte mode and software-reset flash on shutdown
+
+On MT7621 boards with 32MB SPI NOR (such as ZBT-WG3526-32M with MX25L25635E),
+the flash chip remains powered across warm reboot and stays in 4-byte addressing
+mode unless explicitly restored to 3-byte mode in m25p_shutdown().
+---
+--- a/include/linux/mtd/spi-nor.h
++++ b/include/linux/mtd/spi-nor.h
+@@ -102,6 +102,8 @@
+ /* Used for Macronix and Winbond flashes. */
+ #define SPINOR_OP_EN4B		0xb7	/* Enter 4-byte mode */
+ #define SPINOR_OP_EX4B		0xe9	/* Exit 4-byte mode */
++#define SPINOR_OP_RSTEN		0x66	/* Reset Enable */
++#define SPINOR_OP_RST		0x99	/* Reset Memory */
+ #define SPINOR_OP_WREAR		0xc5	/* Write extended address register */
+ #define SPINOR_OP_RDXCR		0x15	/* Read extended configuration register */
+ 
+@@ -233,6 +235,7 @@
+ 	SNOR_F_READY_XSR_RDY	= BIT(4),
+ 	SNOR_F_USE_CLSR		= BIT(5),
+ 	SNOR_F_4B_EXT_ADDR	= BIT(6),
++	SNOR_F_4B_MODE		= BIT(7),
+ };
+ 
+ /**
+@@ -269,10 +272,13 @@
+  *			completely locked
+  * @priv:		the private data
+  */
++struct flash_info;
++
+ struct spi_nor {
+ 	struct mtd_info		mtd;
+ 	struct mutex		lock;
+ 	struct device		*dev;
++	const struct flash_info	*info;
+ 	u32			page_size;
+ 	u8			addr_width;
+ 	u8			erase_opcode;
+@@ -393,5 +399,6 @@
+  */
+ int spi_nor_scan(struct spi_nor *nor, const char *name,
+ 		 const struct spi_nor_hwcaps *hwcaps);
++void spi_nor_restore(struct spi_nor *nor);
+ 
+ #endif
+--- a/drivers/mtd/spi-nor/spi-nor.c
++++ b/drivers/mtd/spi-nor/spi-nor.c
+@@ -13,6 +13,7 @@
+ #include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/module.h>
++#include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/mutex.h>
+ #include <linux/math64.h>
+@@ -2929,6 +2930,8 @@
+ 	if (ret)
+ 		return ret;
+ 
++	nor->info = info;
++
+ 	if (nor->addr_width) {
+ 		/* already configured from SFDP */
+ 	} else if (info->addr_width) {
+@@ -2941,15 +2944,19 @@
+ 				ret = read_xcr(nor);
+ 				if (!(ret > 0 && (ret & XCR_DEF_4B_ADDR_MODE)))
+ 					spi_nor_set_4byte_read(nor, info);
+-				else
++				else {
+ 					set_4byte(nor, info, 1);
++					nor->flags |= SNOR_F_4B_MODE;
++				}
+ 			} else
+ 				spi_nor_set_4byte_read(nor, info);
+ 		} else if (JEDEC_MFR(info) == SNOR_MFR_SPANSION ||
+ 			 info->flags & SPI_NOR_4B_OPCODES)
+ 			spi_nor_set_4byte_opcodes(nor, info);
+-		else
++		else {
+ 			set_4byte(nor, info, 1);
++			nor->flags |= SNOR_F_4B_MODE;
++		}
+ 	} else {
+ 		nor->addr_width = 3;
+ 	}
+@@ -2989,6 +2996,23 @@
+ }
+ EXPORT_SYMBOL_GPL(spi_nor_scan);
+ 
++void spi_nor_restore(struct spi_nor *nor)
++{
++	/* Restore 3-byte addressing mode before warm reboot so 3B bootloaders boot */
++	if (nor->info && (nor->flags & SNOR_F_4B_MODE)) {
++		if (!spi_nor_lock_and_prep(nor, SPI_NOR_OPS_LOCK)) {
++			spi_nor_wait_till_ready(nor);
++			set_4byte(nor, nor->info, 0);
++			nor->write_reg(nor, SPINOR_OP_RSTEN, NULL, 0);
++			nor->write_reg(nor, SPINOR_OP_RST, NULL, 0);
++			udelay(50);
++			spi_nor_unlock_and_unprep(nor, SPI_NOR_OPS_LOCK);
++		}
++		dev_info(nor->dev, "restored 3-byte addressing mode for reboot\n");
++	}
++}
++EXPORT_SYMBOL_GPL(spi_nor_restore);
++
+ static const struct flash_info *spi_nor_match_id(const char *name)
+ {
+ 	const struct flash_info *id = spi_nor_ids;
+--- a/drivers/mtd/devices/m25p80.c
++++ b/drivers/mtd/devices/m25p80.c
+@@ -309,10 +309,19 @@
+ {
+ 	struct m25p	*flash = spi_get_drvdata(spi);
+ 
++	spi_nor_restore(&flash->spi_nor);
++
+ 	/* Clean up MTD stuff. */
+ 	return mtd_device_unregister(&flash->spi_nor.mtd);
+ }
+ 
++static void m25p_shutdown(struct spi_device *spi)
++{
++	struct m25p	*flash = spi_get_drvdata(spi);
++
++	spi_nor_restore(&flash->spi_nor);
++}
++
+ /*
+  * Do NOT add to this array without reading the following:
+  *
+@@ -387,6 +396,7 @@
+ 	.id_table	= m25p_ids,
+ 	.probe	= m25p_probe,
+ 	.remove	= m25p_remove,
++	.shutdown	= m25p_shutdown,
+ 
+ 	/* REVISIT: many of these chips have deep power-down modes, which
+ 	 * should clearly be entered on suspend() to minimize power use.
