@@ -1118,7 +1118,7 @@ dnsmasq_start()
 	[ -e "$hostsfile" ] && xappend "--dhcp-hostsfile=$hostsfile"
 
 	local rebind
-	config_get_bool rebind "$cfg" rebind_protection 1
+	config_get_bool rebind "$cfg" rebind_protection 0
 	[ $rebind -gt 0 ] && {
 		log_once \
 			"DNS rebinding protection is active," \
