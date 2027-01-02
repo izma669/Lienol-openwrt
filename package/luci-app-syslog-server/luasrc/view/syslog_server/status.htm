@@ -1,0 +1,31 @@
+<fieldset class="cbi-section">
+	<legend><%:运行状态%></legend>
+	<div id="syslog_srv_status" style="padding:8px 12px;font-size:13px;line-height:1.7;">
+		<em><%:正在检测日志服务状态...%></em>
+	</div>
+</fieldset>
+<script type="text/javascript">//<![CDATA[
+	XHR.poll(3, '<%=url("admin/services/syslog_server/api_status")%>', null, function(x, data) {
+		var el = document.getElementById('syslog_srv_status');
+		if (!el || !data) return;
+		var ports = [];
+		if (data.udp) ports.push('UDP:' + data.udp);
+		if (data.tcp) ports.push('TCP:' + data.tcp);
+		if (data.running) {
+			var listenHtml = data.server_enabled
+				? (' &nbsp;|&nbsp; 服务端监听：<b>' + (ports.join(' / ') || '未开启端口') + '</b>')
+				: ' &nbsp;|&nbsp; 服务端：<b>未启用（纯客户端模式）</b>';
+			var fwdHtml = data.forward
+				? (' &nbsp;|&nbsp; 客户端外发：<b>' + data.forward + '</b>')
+				: ' &nbsp;|&nbsp; 客户端外发：<b>未启用</b>';
+			el.innerHTML = '<span style="color:#16a34a;font-weight:bold;">● syslog-ng 运行中</span>'
+				+ listenHtml
+				+ fwdHtml
+				+ ' &nbsp;|&nbsp; 硬盘(<code>' + data.disk_dir + '</code>)：<b>' + data.disk_used + '</b>'
+				+ ' &nbsp;|&nbsp; 内存(<code>' + data.tmp_dir + '</code>)：<b>' + data.tmp_used + '</b>';
+		} else {
+			el.innerHTML = '<span style="color:#dc2626;font-weight:bold;">● syslog-ng 未运行</span>'
+				+ ' &nbsp;|&nbsp; 硬盘：<code>' + data.disk_dir + '</code> &nbsp;|&nbsp; 内存：<code>' + data.tmp_dir + '</code>';
+		}
+	});
+//]]></script>

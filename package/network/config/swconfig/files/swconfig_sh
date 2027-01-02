@@ -1,6 +1,8 @@
 #!/bin/sh /etc/rc.common
 
 START=99
+PID_FILE="/var/run/swconfig_sh.pid"
+STATE_DIR="/tmp/swconfig_sh_state"
 
 config_n_get() {
 	local ret=$(uci -q get "network.${1}.${2}" 2>/dev/null)
@@ -14,7 +16,7 @@ config_t_get() {
 }
 
 boot() {
-	start >/dev/null 2>&1 &
+	start
 }
 
 get_port_status() {
@@ -25,39 +27,99 @@ get_port_status() {
 	echo "$(swconfig dev ${switch_id} port ${port} get link | awk '{print $2}' | cut -d":" -f2)"
 }
 
+# 检测当前是否处于无线桥接 / 无线中继（STA / WWAN / WDS / relayd）模式
+is_wireless_bridge() {
+	# 1. relayd 无线桥接进程正在运行
+	pidof relayd >/dev/null 2>&1 && return 0
+
+	# 2. 默认路由走无线接口（wlan* / sta* / ath* / apcli* / ra* / rai*）
+	if ip route show default 2>/dev/null | grep -qE 'dev (wlan|sta|ath|apcli|ra|rai)[0-9a-zA-Z._-]*'; then
+		return 0
+	fi
+
+	# 3. 无线配置中启用了未禁用的 sta/wds 接口且对应网络已上线
+	local sta_sec disabled net
+	for sta_sec in $(uci show wireless 2>/dev/null | grep -E "\.mode='(sta|wds)'" | cut -d'.' -f2); do
+		disabled="$(uci -q get "wireless.${sta_sec}.disabled")"
+		[ "$disabled" = "1" ] && continue
+		net="$(uci -q get "wireless.${sta_sec}.network")"
+		if [ -n "$net" ] && ubus call "network.interface.${net}" status 2>/dev/null | grep -q '"up": true'; then
+			return 0
+		fi
+	done
+
+	return 1
+}
+
+is_wan_ifname() {
+	local target="$1"
+	local wan_if="$(uci -q get network.wan.ifname 2>/dev/null)"
+	local wan6_if="$(uci -q get network.wan6.ifname 2>/dev/null)"
+	[ "$target" = "$wan_if" ] || [ "$target" = "$wan6_if" ]
+}
+
 monitor() {
+	mkdir -p "$STATE_DIR"
+	local wbridge=0
+	if is_wireless_bridge; then
+		wbridge=1
+	fi
+
+	local prev_mode=""
+	[ -f "$STATE_DIR/mode" ] && prev_mode="$(cat "$STATE_DIR/mode" 2>/dev/null)"
+	if [ "$prev_mode" != "$wbridge" ]; then
+		echo "$wbridge" > "$STATE_DIR/mode"
+		if [ "$wbridge" = "1" ]; then
+			logger -t swconfig_sh "检测到无线桥接/中继模式，已跳过空置 WAN 口复位检测"
+		else
+			logger -t swconfig_sh "当前为有线模式，启用网口状态变化单次复位检测"
+		fi
+	fi
+
 	local swconfig_list=$(swconfig list 2>/dev/null | awk '{print $2}')
 	[ -n "${swconfig_list}" ] && {
-		for i in "${swconfig_list}"; do
-			#local vid_ports=$(swconfig dev ${i} show | grep "ports:" | awk -F 'ports:' '{print $2}' | awk -F 't ' '{print $2}')
+		for i in ${swconfig_list}; do
 			local ids=$(uci show network | grep "=switch_vlan" | awk -F '.' '{print $2}' | awk -F '=' '{print $1}')
 			[ -n "$ids" ] && {
 				for id in $ids; do
-					local port_count=0
 					local status=""
 					local device=$(config_n_get $id device)
+					[ "$device" != "$i" ] && continue
 					local vlan=$(config_n_get $id vlan)
 					local ports=$(config_n_get $id ports)
 					[ -n "$ports" ] && {
 						local eth_num=$(echo ${device} | awk -F 'switch' '{print $2}')
+						local ifn="eth${eth_num}.${vlan}"
 						for p in $ports; do
 							[ -n "$(echo $p | grep 't')" ] && continue
-							port_count=$(expr ${port_count} + 1)
 							local port_status=$(get_port_status ${device} ${p})
 							[ $? -eq 1 ] && continue
 							status="${status}${port_status}"
 						done
-						if (echo ${status} | grep "up" >/dev/null && ! echo ${status} | grep "down" >/dev/null); then
-							# up
-							#logger -t swconfig "${device} vlan ${vlan} link up."
+
+						local cur_state="unknown"
+						if echo "${status}" | grep -q "up"; then
+							cur_state="up"
+						elif echo "${status}" | grep -q "down"; then
+							cur_state="down"
+						fi
+
+						local sfile="${STATE_DIR}/${device}_vlan${vlan}"
+						local prev_state=""
+						[ -f "$sfile" ] && prev_state="$(cat "$sfile" 2>/dev/null)"
+						echo "$cur_state" > "$sfile"
+
+						# 无线桥接/中继模式下，跳过空置 WAN 口的复位操作
+						if [ "$wbridge" = "1" ] && is_wan_ifname "$ifn"; then
 							continue
-						elif (echo ${status} | grep "down" >/dev/null && ! echo ${status} | grep "up" >/dev/null); then
-							# down
-							#logger -t swconfig "${device} vlan ${vlan} link down."
-							ifconfig eth${eth_num}.${vlan} down
+						fi
+
+						# 仅在网口刚从 up 变为 down 时触发一次复位，不再反复拉起空网口
+						if [ "$prev_state" = "up" ] && [ "$cur_state" = "down" ]; then
+							logger -t swconfig_sh "${ifn} 网口由连接变为断开，执行单次链路复位"
+							ifconfig "$ifn" down
 							sleep 3
-							ifconfig eth${eth_num}.${vlan} up
-							continue
+							ifconfig "$ifn" up
 						fi
 					}
 				done
@@ -67,12 +129,26 @@ monitor() {
 }
 
 start() {
-	while true; do
-		monitor
-		sleep 5
-	done
+	stop
+	rm -rf "$STATE_DIR"
+	mkdir -p "$STATE_DIR"
+	(
+		while true; do
+			monitor
+			sleep 5
+		done
+	) >/dev/null 2>&1 &
+	echo "$!" > "$PID_FILE"
 }
 
 stop() {
-	top -bn1 | grep swconfig_sh | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
+	if [ -f "$PID_FILE" ]; then
+		local pid="$(cat "$PID_FILE" 2>/dev/null)"
+		[ -n "$pid" ] && kill "$pid" 2>/dev/null
+		rm -f "$PID_FILE"
+	fi
+	local p
+	for p in $(ps | awk '/swconfig_sh (boot|start)/ && !/awk/ {print $1}'); do
+		[ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill "$p" 2>/dev/null
+	done
 }

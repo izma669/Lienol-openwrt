@@ -1,0 +1,41 @@
+<fieldset class="cbi-section">
+	<legend><%:连通性测试%></legend>
+	<div style="padding:8px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;">
+		<label for="syslog_cli_test_msg"><%:测试内容：%> </label>
+		<input type="text" id="syslog_cli_test_msg" value="Syslog 客户端连通性测试消息" style="width:260px;max-width:100%;" />
+		<button type="button" class="cbi-button cbi-button-apply" id="syslog_cli_test_btn"><%:立即发送测试日志%></button>
+		<span id="syslog_cli_test_res" style="margin-left:6px;"></span>
+	</div>
+	<div style="padding:0 12px 8px;color:#666;font-size:12px;">
+		<%:提示：修改上方配置后请先点击页面底部「保存&应用」，再点击此处按钮向目标服务器发送一条即时测试日志。%>
+	</div>
+</fieldset>
+<script type="text/javascript">//<![CDATA[
+(function() {
+	var btn = document.getElementById('syslog_cli_test_btn');
+	var msgEl = document.getElementById('syslog_cli_test_msg');
+	var resEl = document.getElementById('syslog_cli_test_res');
+	if (!btn) return;
+	btn.addEventListener('click', function() {
+		var msg = (msgEl && msgEl.value) ? msgEl.value.trim() : 'Syslog 客户端连通性测试消息';
+		resEl.style.color = '#666';
+		resEl.textContent = '正在发送...';
+		var url = '<%=url("admin/services/syslog_server/api_test_forward")%>?msg=' + encodeURIComponent(msg) + '&_=' + Date.now();
+		fetch(url, { credentials: 'same-origin', cache: 'no-store' })
+			.then(function(r) { return r.json(); })
+			.then(function(data) {
+				if (data && data.ok) {
+					resEl.style.color = '#16a34a';
+					resEl.textContent = '✓ ' + (data.message || '已触发发送');
+				} else {
+					resEl.style.color = '#dc2626';
+					resEl.textContent = '✗ ' + ((data && data.error) || '发送失败');
+				}
+			})
+			.catch(function(e) {
+				resEl.style.color = '#dc2626';
+				resEl.textContent = '✗ 请求异常: ' + e;
+			});
+	});
+})();
+//]]></script>

@@ -1,0 +1,4 @@
+#!/bin/sh
+chmod +x /etc/init.d/syslog_server /usr/bin/syslog_server_cleanup 2>/dev/null
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache 2>/dev/null
+exit 0

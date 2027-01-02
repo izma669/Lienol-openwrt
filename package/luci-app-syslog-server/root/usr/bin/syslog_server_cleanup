@@ -1,0 +1,129 @@
+#!/bin/sh
+# 1. 内存 (/tmp/syslog_mem) 日志严格限制 <= 5MB 并强制轮询滚动（copytruncate 不中断 syslog-ng 写入）
+# 2. 硬盘日志按保留天数与总目录容量上限自动清理
+
+. /lib/functions.sh
+config_load syslog_server
+
+config_get log_dir main log_dir "/mnt/sda1/syslog"
+config_get tmp_dir main tmp_dir "/tmp/syslog_mem"
+config_get tmp_max_mb main tmp_max_mb 5
+config_get tmp_rotations main tmp_rotations 3
+config_get retain_days main retain_days 30
+config_get max_dir_mb main max_dir_mb 500
+
+# 严格硬性封顶：内存模式单客户绝不超过 5 MB（5120 KB）
+[ -z "$tmp_max_mb" ] && tmp_max_mb=5
+[ "$tmp_max_mb" -gt 5 ] 2>/dev/null && tmp_max_mb=5
+[ "$tmp_max_mb" -lt 1 ] 2>/dev/null && tmp_max_mb=1
+[ -z "$tmp_rotations" ] && tmp_rotations=3
+[ "$tmp_rotations" -lt 1 ] 2>/dev/null && tmp_rotations=1
+[ "$tmp_rotations" -gt 10 ] 2>/dev/null && tmp_rotations=10
+
+rotate_tmp_client() {
+	local cdir="$1"
+	local max_mb="$2"
+	local rots="$3"
+
+	[ "$max_mb" -gt 5 ] 2>/dev/null && max_mb=5
+	[ "$max_mb" -lt 1 ] 2>/dev/null && max_mb=1
+	[ "$rots" -lt 1 ] 2>/dev/null && rots=1
+
+	local max_kb=$((max_mb * 1024))
+	# 将上限均分为 (rots + 1) 份：current.log + current.1.log .. current.N.log
+	local seg_kb=$((max_kb / (rots + 1)))
+	[ "$seg_kb" -lt 64 ] && seg_kb=64
+
+	local cur_file="$cdir/current.log"
+	if [ -f "$cur_file" ]; then
+		local cur_kb=$(du -k "$cur_file" 2>/dev/null | awk '{print $1}')
+		if [ "${cur_kb:-0}" -ge "$seg_kb" ]; then
+			# 滚动旧文件：current.(N-1).log -> current.N.log（最旧覆盖）
+			local i="$rots"
+			while [ "$i" -gt 1 ]; do
+				local prev=$((i - 1))
+				[ -f "$cdir/current.${prev}.log" ] && mv -f "$cdir/current.${prev}.log" "$cdir/current.${i}.log"
+				i="$prev"
+			done
+			# copytruncate：先保留最后 seg_kb 到 current.1.log，再原地清空 current.log，保证 syslog-ng 句柄不失效
+			tail -c $((seg_kb * 1024)) "$cur_file" > "$cdir/current.1.log" 2>/dev/null
+			: > "$cur_file"
+		fi
+	fi
+
+	# 二次硬性兜底：确保该客户端内存目录总大小严格 <= max_kb (<= 5120 KB)
+	local total_kb=$(du -sk "$cdir" 2>/dev/null | awk '{print $1}')
+	if [ "${total_kb:-0}" -gt "$max_kb" ]; then
+		local j="$rots"
+		while [ "$j" -ge 1 ] && [ "${total_kb:-0}" -gt "$max_kb" ]; do
+			rm -f "$cdir/current.${j}.log"
+			total_kb=$(du -sk "$cdir" 2>/dev/null | awk '{print $1}')
+			j=$((j - 1))
+		done
+		if [ "${total_kb:-0}" -gt "$max_kb" ] && [ -f "$cur_file" ]; then
+			tail -c $((seg_kb * 1024)) "$cur_file" > "${cur_file}.trim" 2>/dev/null
+			cat "${cur_file}.trim" > "$cur_file"
+			rm -f "${cur_file}.trim"
+		fi
+	fi
+}
+
+# 读取单独配置的客户端内存上限映射
+get_client_tmp_limits() {
+	local target_lbl="$1"
+	RES_MB="$tmp_max_mb"
+	RES_ROTS="$tmp_rotations"
+	check_one() {
+		local sec="$1"
+		local lbl match mb rots
+		config_get lbl "$sec" label ""
+		config_get match "$sec" match ""
+		local safe="$(printf '%s' "${lbl:-$match}" | sed 's/[^A-Za-z0-9._-]/_/g')"
+		if [ "$safe" = "$target_lbl" ]; then
+			config_get mb "$sec" tmp_max_mb "$tmp_max_mb"
+			config_get rots "$sec" tmp_rotations "$tmp_rotations"
+			RES_MB="$mb"
+			RES_ROTS="$rots"
+		fi
+	}
+	config_foreach check_one client_rule
+}
+
+# ===== 0. 兼容 OpenWrt「状态->系统日志」(/var/log/messages) 严格限容 <= 512KB =====
+if [ -f "/var/log/messages" ]; then
+	msg_kb=$(du -k "/var/log/messages" 2>/dev/null | awk '{print $1}')
+	if [ "${msg_kb:-0}" -gt 512 ]; then
+		tail -c 262144 "/var/log/messages" > "/tmp/.syslog_msg.trim" 2>/dev/null
+		cat "/tmp/.syslog_msg.trim" > "/var/log/messages"
+		rm -f "/tmp/.syslog_msg.trim"
+	fi
+fi
+
+# ===== 1. 强制巡检并轮询所有内存 (/tmp/syslog_mem) 客户端目录 =====
+if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+	for cdir in "$tmp_dir"/*; do
+		[ -d "$cdir" ] || continue
+		cname="$(basename "$cdir")"
+		get_client_tmp_limits "$cname"
+		rotate_tmp_client "$cdir" "$RES_MB" "$RES_ROTS"
+	done
+fi
+
+# ===== 2. 硬盘目录按保留天数与总容量上限自动清理 =====
+if [ -n "$log_dir" ] && [ -d "$log_dir" ] && [ "$log_dir" != "$tmp_dir" ]; then
+	if [ "${retain_days:-0}" -gt 0 ] 2>/dev/null; then
+		find "$log_dir" -type f -name '*.log' -mtime +"$retain_days" -delete 2>/dev/null
+	fi
+	if [ "${max_dir_mb:-0}" -gt 0 ] 2>/dev/null; then
+		max_kb=$((max_dir_mb * 1024))
+		cur_kb=$(du -sk "$log_dir" 2>/dev/null | awk '{print $1}')
+		guard=0
+		while [ "${cur_kb:-0}" -gt "$max_kb" ] && [ "$guard" -lt 200 ]; do
+			guard=$((guard + 1))
+			oldest=$(find "$log_dir" -type f -name '*.log' -exec ls -1tr {} + 2>/dev/null | head -n 1)
+			[ -z "$oldest" ] && break
+			rm -f "$oldest"
+			cur_kb=$(du -sk "$log_dir" 2>/dev/null | awk '{print $1}')
+		done
+	fi
+fi

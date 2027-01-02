@@ -1,0 +1,561 @@
+#!/bin/sh /etc/rc.common
+
+START=85
+STOP=15
+
+CONF_OUT="/etc/syslog-ng.conf"
+CRON_FILE="/etc/crontabs/root"
+
+escape_sng() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+sanitize_name() {
+	printf '%s' "$1" | sed 's/[^A-Za-z0-9._-]/_/g'
+}
+
+load_client_opts() {
+	local has_cli
+	config_get has_cli client TYPE ""
+	if [ -n "$has_cli" ]; then
+		config_get_bool cli_enabled client enabled 0
+		config_get cli_host client host ""
+		config_get cli_port client port 514
+		config_get cli_proto client proto "udp"
+		config_get cli_scope client scope "local"
+		config_get cli_min_level client min_level "info"
+		config_get cli_custom_host client custom_host ""
+		config_get cli_local_file client local_file ""
+		config_get cli_throttle client throttle 0
+		config_get cli_fifo_size client fifo_size 1000
+		config_get cli_time_reopen client time_reopen 10
+		config_get cli_exclude_kw client exclude_kw ""
+	else
+		config_get_bool cli_enabled main forward_enabled 0
+		config_get cli_host main forward_host ""
+		config_get cli_port main forward_port 514
+		config_get cli_proto main forward_proto "udp"
+		config_get cli_scope main forward_scope "local"
+		cli_min_level="info"
+		cli_custom_host=""
+		cli_local_file=""
+		cli_throttle=0
+		cli_fifo_size=1000
+		cli_time_reopen=10
+		cli_exclude_kw=""
+	fi
+	cli_host="$(printf '%s' "$cli_host" | tr -d ' \t\r\n')"
+	cli_custom_host="$(printf '%s' "$cli_custom_host" | tr -d ' \t\r\n')"
+	cli_local_file="$(printf '%s' "$cli_local_file" | tr -d ' \t\r\n')"
+}
+
+generate_config() {
+	config_load syslog_server
+	local enabled udp_enabled udp_port tcp_enabled tcp_port wan_access
+	local default_storage log_dir tmp_dir tmp_max_mb tmp_rotations
+	local split_mode log_local suppress_sec rate_limit max_connections
+	local min_level ip_whitelist kw_whitelist kw_blacklist
+	local cli_enabled cli_host cli_port cli_proto cli_scope
+	local cli_min_level cli_custom_host cli_local_file
+	local cli_throttle cli_fifo_size cli_time_reopen cli_exclude_kw
+
+	config_get_bool enabled main enabled 1
+	config_get_bool udp_enabled main udp_enabled 1
+	config_get udp_port main udp_port 514
+	config_get_bool tcp_enabled main tcp_enabled 1
+	config_get tcp_port main tcp_port 5514
+	config_get_bool wan_access main wan_access 0
+	config_get default_storage main default_storage "disk"
+	config_get log_dir main log_dir "/mnt/sda1/syslog"
+	config_get tmp_dir main tmp_dir "/tmp/syslog_mem"
+	config_get tmp_max_mb main tmp_max_mb 5
+	config_get tmp_rotations main tmp_rotations 3
+	config_get split_mode main split_mode "host_ip"
+	config_get_bool log_local main log_local 1
+	config_get suppress_sec main suppress_sec 30
+	config_get rate_limit main rate_limit 2
+	config_get max_connections main max_connections 50
+	config_get min_level main min_level "all"
+	config_get ip_whitelist main ip_whitelist ""
+	config_get kw_whitelist main kw_whitelist ""
+	config_get kw_blacklist main kw_blacklist ""
+
+	load_client_opts
+
+	local remote_active=0
+	if [ "$enabled" = "1" ] && { [ "$udp_enabled" = "1" ] || [ "$tcp_enabled" = "1" ]; }; then
+		remote_active=1
+	fi
+	local forward_active=0
+	if [ "$cli_enabled" = "1" ] && [ -n "$cli_host" ] && [ -n "$cli_port" ]; then
+		forward_active=1
+	fi
+
+	mkdir -p /var/log 2>/dev/null
+	touch /var/log/messages 2>/dev/null
+	[ -z "$log_dir" ] && log_dir="/tmp/syslog_mem"
+	[ -z "$tmp_dir" ] && tmp_dir="/tmp/syslog_mem"
+	if [ "$enabled" = "1" ]; then
+		mkdir -p "$log_dir" 2>/dev/null || log_dir="$tmp_dir"
+		mkdir -p "$tmp_dir" 2>/dev/null
+	fi
+	if [ -n "$cli_local_file" ]; then
+		mkdir -p "$(dirname "$cli_local_file")" 2>/dev/null
+	fi
+
+	local client_path='${HOST}_${SOURCEIP}'
+	case "$split_mode" in
+		host) client_path='${HOST}' ;;
+		ip) client_path='${SOURCEIP}' ;;
+		*) client_path='${HOST}_${SOURCEIP}' ;;
+	esac
+
+	local tmp_conf="/tmp/syslog-ng.conf.gen"
+	local cli_defs="/tmp/syslog-ng.cli_defs.gen"
+	local cli_logs="/tmp/syslog-ng.cli_logs.gen"
+	: > "$cli_defs"
+	: > "$cli_logs"
+
+	# 服务端通用过滤开关
+	local use_level=0
+	case "$min_level" in
+		notice|warning|err) use_level=1 ;;
+	esac
+	local use_rate=0
+	[ "${rate_limit:-0}" -gt 0 ] 2>/dev/null && use_rate=1
+
+	local filter_block="/tmp/syslog-ng.filters.gen"
+	: > "$filter_block"
+	local use_ip_wl=0 use_kw_wl=0 use_kw_bl=0
+
+	if [ "$remote_active" = "1" ]; then
+		case "$min_level" in
+			notice)  echo 'filter f_level { level(notice..emerg); };' >> "$filter_block" ;;
+			warning) echo 'filter f_level { level(warning..emerg); };' >> "$filter_block" ;;
+			err)     echo 'filter f_level { level(err..emerg); };' >> "$filter_block" ;;
+		esac
+
+		if [ "$use_rate" = "1" ]; then
+			echo "filter f_ratelimit { rate-limit(template(\"\${SOURCEIP}\") rate(${rate_limit})); };" >> "$filter_block"
+		fi
+
+		local ip_expr="" line clean esc
+		for line in $(printf '%s\n' "$ip_whitelist" | tr ',; \r' '\n'); do
+			clean="$(printf '%s' "$line" | tr -d ' \t\r\n')"
+			[ -z "$clean" ] && continue
+			esc="$(escape_sng "$clean")"
+			if [ -z "$ip_expr" ]; then ip_expr="netmask(\"${esc}\")"; else ip_expr="${ip_expr} or netmask(\"${esc}\")"; fi
+		done
+		if [ -n "$ip_expr" ]; then
+			use_ip_wl=1
+			echo "filter f_ip_wl { ${ip_expr}; };" >> "$filter_block"
+		fi
+
+		local OLD_IFS="$IFS"
+		IFS='
+'
+		local wl_expr=""
+		for line in $(printf '%s\n' "$kw_whitelist" | tr '\r' '\n'); do
+			clean="$(printf '%s' "$line" | sed 's/^[ \t]*//;s/[ \t]*$//')"
+			[ -z "$clean" ] && continue
+			esc="$(escape_sng "$clean")"
+			if [ -z "$wl_expr" ]; then wl_expr="message(\"${esc}\" flags(\"substring\" \"ignore-case\"))"; else wl_expr="${wl_expr} or message(\"${esc}\" flags(\"substring\" \"ignore-case\"))"; fi
+		done
+		if [ -n "$wl_expr" ]; then
+			use_kw_wl=1
+			echo "filter f_kw_wl { ${wl_expr}; };" >> "$filter_block"
+		fi
+
+		local bl_expr=""
+		for line in $(printf '%s\n' "$kw_blacklist" | tr '\r' '\n'); do
+			clean="$(printf '%s' "$line" | sed 's/^[ \t]*//;s/[ \t]*$//')"
+			[ -z "$clean" ] && continue
+			esc="$(escape_sng "$clean")"
+			if [ -z "$bl_expr" ]; then bl_expr="not message(\"${esc}\" flags(\"substring\" \"ignore-case\"))"; else bl_expr="${bl_expr} and not message(\"${esc}\" flags(\"substring\" \"ignore-case\"))"; fi
+		done
+		IFS="$OLD_IFS"
+		if [ -n "$bl_expr" ]; then
+			use_kw_bl=1
+			echo "filter f_kw_bl { ${bl_expr}; };" >> "$filter_block"
+		fi
+	fi
+
+	# 客户端外发专用过滤器与自定义主机名改写
+	local use_fwd_level=0 use_fwd_bl=0 use_fwd_host=0
+	if [ "$forward_active" = "1" ]; then
+		case "$cli_min_level" in
+			info)    use_fwd_level=1; echo 'filter f_fwd_level { level(info..emerg); };' >> "$filter_block" ;;
+			notice)  use_fwd_level=1; echo 'filter f_fwd_level { level(notice..emerg); };' >> "$filter_block" ;;
+			warning) use_fwd_level=1; echo 'filter f_fwd_level { level(warning..emerg); };' >> "$filter_block" ;;
+			err)     use_fwd_level=1; echo 'filter f_fwd_level { level(err..emerg); };' >> "$filter_block" ;;
+			crit)    use_fwd_level=1; echo 'filter f_fwd_level { level(crit..emerg); };' >> "$filter_block" ;;
+		esac
+
+		local OLD_IFS2="$IFS"
+		IFS='
+'
+		local fbl_expr="" fline fclean fesc
+		for fline in $(printf '%s\n' "$cli_exclude_kw" | tr '\r' '\n'); do
+			fclean="$(printf '%s' "$fline" | sed 's/^[ \t]*//;s/[ \t]*$//')"
+			[ -z "$fclean" ] && continue
+			fesc="$(escape_sng "$fclean")"
+			if [ -z "$fbl_expr" ]; then fbl_expr="not message(\"${fesc}\" flags(\"substring\" \"ignore-case\"))"; else fbl_expr="${fbl_expr} and not message(\"${fesc}\" flags(\"substring\" \"ignore-case\"))"; fi
+		done
+		IFS="$OLD_IFS2"
+		if [ -n "$fbl_expr" ]; then
+			use_fwd_bl=1
+			echo "filter f_fwd_bl { ${fbl_expr}; };" >> "$filter_block"
+		fi
+
+		if [ -n "$cli_custom_host" ]; then
+			use_fwd_host=1
+			local esc_chost="$(escape_sng "$cli_custom_host")"
+			echo "rewrite r_fwd_host { set(\"${esc_chost}\", value(\"HOST\")); };" >> "$filter_block"
+		fi
+	fi
+
+	# 收集服务端每个客户端的专属存储规则
+	if [ "$remote_active" = "1" ]; then
+		CLI_IDX=0
+		handle_client_rule() {
+			local sec="$1"
+			local c_en c_match c_label c_storage
+			config_get_bool c_en "$sec" enabled 1
+			[ "$c_en" != "1" ] && return
+			config_get c_match "$sec" match ""
+			config_get c_label "$sec" label ""
+			config_get c_storage "$sec" storage "disk"
+			c_match="$(printf '%s' "$c_match" | tr -d ' \t\r\n')"
+			[ -z "$c_match" ] && return
+
+			CLI_IDX=$((CLI_IDX + 1))
+			local safe_lbl="$(sanitize_name "${c_label:-$c_match}")"
+			[ -z "$safe_lbl" ] && safe_lbl="client_${CLI_IDX}"
+			local esc_m="$(escape_sng "$c_match")"
+
+			local f_expr
+			case "$c_match" in
+				[0-9]*.[0-9]*.[0-9]*.[0-9]*)
+					f_expr="netmask(\"${esc_m}\")"
+					;;
+				*)
+					f_expr="host(\"${esc_m}\" flags(\"substring\" \"ignore-case\"))"
+					;;
+			esac
+
+			local dest_file
+			if [ "$c_storage" = "tmp" ]; then
+				dest_file="${tmp_dir}/${safe_lbl}/current.log"
+			else
+				dest_file="${log_dir}/${safe_lbl}/\${YEAR}-\${MONTH}-\${DAY}.log"
+			fi
+
+			{
+				echo "filter f_cli_${CLI_IDX} { ${f_expr}; };"
+				echo "destination d_cli_${CLI_IDX} {"
+				echo "    file(\"${dest_file}\""
+				echo '         template("${YEAR}-${MONTH}-${DAY} ${HOUR}:${MIN}:${SEC} [${SOURCEIP}] [${LEVEL}] [${PROGRAM}] ${MSG}\n"));'
+				echo '};'
+			} >> "$cli_defs"
+
+			{
+				echo 'log {'
+				echo '    source(s_remote);'
+				echo "    filter(f_cli_${CLI_IDX});"
+				[ "$use_ip_wl" = "1" ] && echo '    filter(f_ip_wl);'
+				[ "$use_level" = "1" ] && echo '    filter(f_level);'
+				[ "$use_kw_bl" = "1" ] && echo '    filter(f_kw_bl);'
+				[ "$use_kw_wl" = "1" ] && echo '    filter(f_kw_wl);'
+				[ "$use_rate" = "1" ] && echo '    filter(f_ratelimit);'
+				echo "    destination(d_cli_${CLI_IDX});"
+				echo '    flags(final);'
+				echo '};'
+			} >> "$cli_logs"
+		}
+		config_foreach handle_client_rule client_rule
+	fi
+
+	local tz_off="$(date +%z 2>/dev/null | sed 's/^\([+-][0-9][0-9]\)\([0-9][0-9]\)$/\1:\2/')"
+	{
+		echo '@version: 3.38'
+		echo '@include "scl.conf"'
+		echo ''
+		echo 'options {'
+		echo '    chain_hostnames(no);'
+		echo '    create_dirs(yes);'
+		echo '    dir_perm(0755);'
+		echo '    perm(0644);'
+		echo '    keep_hostname(yes);'
+		echo '    use_dns(no);'
+		echo '    stats_freq(3600);'
+		echo '    flush_lines(1);'
+		if [ -n "$tz_off" ]; then
+			echo "    time_zone(\"${tz_off}\");"
+		fi
+		echo "    time_reopen(${cli_time_reopen:-10});"
+		if [ "${suppress_sec:-0}" -gt 0 ] 2>/dev/null; then
+			echo "    suppress(${suppress_sec});"
+		fi
+		echo '};'
+		echo ''
+
+		echo 'source s_local_sys {'
+		echo '    internal();'
+		echo '    unix-dgram("/dev/log");'
+		echo '};'
+		echo ''
+		echo 'source s_local_kern {'
+		echo '    file("/proc/kmsg" program_override("kernel"));'
+		echo '};'
+		echo ''
+
+		if [ "$remote_active" = "1" ]; then
+			echo 'source s_remote {'
+			if [ "$udp_enabled" = "1" ] && [ -n "$udp_port" ]; then
+				echo "    udp(ip(0.0.0.0) port(${udp_port}));"
+			fi
+			if [ "$tcp_enabled" = "1" ] && [ -n "$tcp_port" ]; then
+				echo "    tcp(ip(0.0.0.0) port(${tcp_port}) max-connections(${max_connections:-50}));"
+			fi
+			echo '};'
+			echo ''
+		fi
+
+		cat "$filter_block"
+		echo ''
+		cat "$cli_defs"
+		echo ''
+
+		echo 'destination d_messages {'
+		echo '    file("/var/log/messages"'
+		echo '         template("${R_YEAR}-${R_MONTH}-${R_DAY} ${R_HOUR}:${R_MIN}:${R_SEC} ${HOST} ${FACILITY}.${LEVEL} ${PROGRAM}: ${MSG}\n"));'
+		echo '};'
+		echo ''
+
+		if [ "$enabled" = "1" ]; then
+			echo 'destination d_local {'
+			echo "    file(\"${log_dir}/local_router/\${R_YEAR}-\${R_MONTH}-\${R_DAY}.log\""
+			echo '         template("${R_YEAR}-${R_MONTH}-${R_DAY} ${R_HOUR}:${R_MIN}:${R_SEC} [${LEVEL}] [${PROGRAM}] ${MSG}\n"));'
+			echo '};'
+			echo ''
+		fi
+
+		if [ "$remote_active" = "1" ]; then
+			echo 'destination d_remote_default {'
+			if [ "$default_storage" = "tmp" ]; then
+				echo "    file(\"${tmp_dir}/${client_path}/current.log\""
+			else
+				echo "    file(\"${log_dir}/${client_path}/\${YEAR}-\${MONTH}-\${DAY}.log\""
+			fi
+			echo '         template("${YEAR}-${MONTH}-${DAY} ${HOUR}:${MIN}:${SEC} [${SOURCEIP}] [${LEVEL}] [${PROGRAM}] ${MSG}\n"));'
+			echo '};'
+			echo ''
+		fi
+
+		if [ -n "$cli_local_file" ]; then
+			local esc_lfile="$(escape_sng "$cli_local_file")"
+			echo 'destination d_cli_local_file {'
+			echo "    file(\"${esc_lfile}\""
+			echo '         template("${R_YEAR}-${R_MONTH}-${R_DAY} ${R_HOUR}:${R_MIN}:${R_SEC} [${LEVEL}] [${PROGRAM}] ${MSG}\n"));'
+			echo '};'
+			echo ''
+		fi
+
+		if [ "$forward_active" = "1" ]; then
+			local esc_fhost="$(escape_sng "$cli_host")"
+			local dest_opts=" log_fifo_size(${cli_fifo_size:-1000})"
+			if [ "${cli_throttle:-0}" -gt 0 ] 2>/dev/null; then
+				dest_opts="${dest_opts} throttle(${cli_throttle})"
+			fi
+			echo 'destination d_forward {'
+			case "$cli_proto" in
+				tcp)
+					echo "    tcp(\"${esc_fhost}\" port(${cli_port})${dest_opts});"
+					;;
+				syslog_udp)
+					echo "    syslog(\"${esc_fhost}\" transport(\"udp\") port(${cli_port})${dest_opts});"
+					;;
+				syslog_tcp)
+					echo "    syslog(\"${esc_fhost}\" transport(\"tcp\") port(${cli_port})${dest_opts});"
+					;;
+				*)
+					echo "    udp(\"${esc_fhost}\" port(${cli_port})${dest_opts});"
+					;;
+			esac
+			echo '};'
+			echo ''
+		fi
+
+		# 0. 始终同步写入 /var/log/messages，保证 LuCI「状态->系统日志」及 logread 命令正常可用
+		echo 'log {'
+		echo '    source(s_local_sys);'
+		echo '    source(s_local_kern);'
+		echo '    destination(d_messages);'
+		echo '};'
+		echo ''
+
+		# 1. 本机日志写盘（在 rewrite 之前执行，确保本地记录原主机名）
+		if [ "$enabled" = "1" ] && [ "$log_local" = "1" ]; then
+			echo 'log {'
+			echo '    source(s_local_sys);'
+			echo '    source(s_local_kern);'
+			echo '    destination(d_local);'
+			echo '};'
+			echo ''
+		fi
+
+		# 2. 可选：同步镜像写入指定本机文件
+		if [ -n "$cli_local_file" ]; then
+			echo 'log {'
+			echo '    source(s_local_sys);'
+			echo '    source(s_local_kern);'
+			echo '    destination(d_cli_local_file);'
+			echo '};'
+			echo ''
+		fi
+
+		# 3. 级联中继：若开启 both，必须在 cli_logs (flags(final)) 之前转发 s_remote
+		if [ "$forward_active" = "1" ] && [ "$cli_scope" = "both" ] && [ "$remote_active" = "1" ]; then
+			echo 'log {'
+			echo '    source(s_remote);'
+			[ "$use_ip_wl" = "1" ] && echo '    filter(f_ip_wl);'
+			[ "$use_level" = "1" ] && echo '    filter(f_level);'
+			[ "$use_kw_bl" = "1" ] && echo '    filter(f_kw_bl);'
+			[ "$use_kw_wl" = "1" ] && echo '    filter(f_kw_wl);'
+			[ "$use_rate" = "1" ] && echo '    filter(f_ratelimit);'
+			[ "$use_fwd_level" = "1" ] && echo '    filter(f_fwd_level);'
+			[ "$use_fwd_bl" = "1" ] && echo '    filter(f_fwd_bl);'
+			echo '    destination(d_forward);'
+			echo '};'
+			echo ''
+		fi
+
+		# 4. 服务端接收落盘规则
+		if [ "$remote_active" = "1" ]; then
+			cat "$cli_logs"
+			echo ''
+			echo 'log {'
+			echo '    source(s_remote);'
+			[ "$use_ip_wl" = "1" ] && echo '    filter(f_ip_wl);'
+			[ "$use_level" = "1" ] && echo '    filter(f_level);'
+			[ "$use_kw_bl" = "1" ] && echo '    filter(f_kw_bl);'
+			[ "$use_kw_wl" = "1" ] && echo '    filter(f_kw_wl);'
+			[ "$use_rate" = "1" ] && echo '    filter(f_ratelimit);'
+			echo '    destination(d_remote_default);'
+			echo '};'
+			echo ''
+		fi
+
+		# 5. 客户端本机日志外发（放在最后，支持 custom_host 改写且不影响本地存储）
+		if [ "$forward_active" = "1" ]; then
+			echo 'log {'
+			case "$cli_scope" in
+				system)
+					echo '    source(s_local_sys);'
+					;;
+				kernel)
+					echo '    source(s_local_kern);'
+					;;
+				*)
+					echo '    source(s_local_sys);'
+					echo '    source(s_local_kern);'
+					;;
+			esac
+			[ "$use_fwd_level" = "1" ] && echo '    filter(f_fwd_level);'
+			[ "$use_fwd_bl" = "1" ] && echo '    filter(f_fwd_bl);'
+			[ "$use_fwd_host" = "1" ] && echo '    rewrite(r_fwd_host);'
+			echo '    destination(d_forward);'
+			echo '};'
+			echo ''
+		fi
+	} > "$tmp_conf"
+
+	rm -f "$filter_block" "$cli_defs" "$cli_logs"
+	mv "$tmp_conf" "$CONF_OUT"
+}
+
+setup_firewall() {
+	iptables -D input_wan_rule -j SYSLOG_SRV_WAN 2>/dev/null
+	iptables -F SYSLOG_SRV_WAN 2>/dev/null
+	iptables -X SYSLOG_SRV_WAN 2>/dev/null
+
+	config_load syslog_server
+	local enabled wan_access udp_enabled udp_port tcp_enabled tcp_port
+	config_get_bool enabled main enabled 1
+	config_get_bool wan_access main wan_access 0
+	config_get_bool udp_enabled main udp_enabled 1
+	config_get udp_port main udp_port 514
+	config_get_bool tcp_enabled main tcp_enabled 1
+	config_get tcp_port main tcp_port 5514
+
+	if [ "$enabled" = "1" ] && [ "$wan_access" = "1" ]; then
+		iptables -N SYSLOG_SRV_WAN 2>/dev/null
+		[ "$udp_enabled" = "1" ] && [ -n "$udp_port" ] && iptables -A SYSLOG_SRV_WAN -p udp --dport "$udp_port" -j ACCEPT
+		[ "$tcp_enabled" = "1" ] && [ -n "$tcp_port" ] && iptables -A SYSLOG_SRV_WAN -p tcp --dport "$tcp_port" -j ACCEPT
+		iptables -I input_wan_rule 1 -j SYSLOG_SRV_WAN 2>/dev/null
+	fi
+}
+
+setup_cron() {
+	mkdir -p /etc/crontabs
+	touch "$CRON_FILE"
+	sed -i '/syslog_server_cleanup/d' "$CRON_FILE"
+	config_load syslog_server
+	local enabled cli_enabled cli_host cli_port cli_proto cli_scope
+	local cli_min_level cli_custom_host cli_local_file
+	local cli_throttle cli_fifo_size cli_time_reopen cli_exclude_kw
+	config_get_bool enabled main enabled 1
+	load_client_opts
+	if [ "$enabled" = "1" ] || { [ "$cli_enabled" = "1" ] && [ -n "$cli_host" ]; }; then
+		echo '* * * * * /usr/bin/syslog_server_cleanup >/dev/null 2>&1' >> "$CRON_FILE"
+	fi
+	/etc/init.d/cron reload 2>/dev/null
+}
+
+start() {
+	config_load syslog_server
+	local enabled cli_enabled cli_host cli_port cli_proto cli_scope
+	local cli_min_level cli_custom_host cli_local_file
+	local cli_throttle cli_fifo_size cli_time_reopen cli_exclude_kw
+
+	config_get_bool enabled main enabled 1
+	load_client_opts
+
+	if [ "$enabled" != "1" ] && { [ "$cli_enabled" != "1" ] || [ -z "$cli_host" ]; }; then
+		stop
+		return 0
+	fi
+
+	generate_config
+	setup_firewall
+	setup_cron
+
+	[ -x /etc/init.d/log ] && /etc/init.d/log stop 2>/dev/null
+
+	if [ -x /etc/init.d/syslog-ng ]; then
+		/etc/init.d/syslog-ng enable 2>/dev/null
+		/etc/init.d/syslog-ng restart
+	else
+		killall syslog-ng 2>/dev/null
+		sleep 1
+		/usr/sbin/syslog-ng -f "$CONF_OUT"
+	fi
+}
+
+stop() {
+	iptables -D input_wan_rule -j SYSLOG_SRV_WAN 2>/dev/null
+	iptables -F SYSLOG_SRV_WAN 2>/dev/null
+	iptables -X SYSLOG_SRV_WAN 2>/dev/null
+	[ -f "$CRON_FILE" ] && sed -i '/syslog_server_cleanup/d' "$CRON_FILE"
+	if [ -x /etc/init.d/syslog-ng ]; then
+		/etc/init.d/syslog-ng stop 2>/dev/null
+	else
+		killall syslog-ng 2>/dev/null
+	fi
+}
+
+restart() {
+	stop
+	sleep 1
+	start
+}

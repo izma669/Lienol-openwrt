@@ -1,0 +1,215 @@
+<%+header%>
+<h2 name="content"><%:客户端独立日志查看%></h2>
+<div class="cbi-map-descr"><%:统一查看存储在「硬盘」与「内存 /tmp（≤5MB 轮询）」的各客户端独立日志。%></div>
+
+<div class="cbi-section" style="padding:12px;">
+	<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;">
+		<label><b><%:客户端：%></b></label>
+		<select id="sl_client" style="min-width:210px;"></select>
+
+		<label><b><%:文件：%></b></label>
+		<select id="sl_file" style="min-width:140px;"></select>
+
+		<label><b><%:行数：%></b></label>
+		<select id="sl_lines">
+			<option value="100">最后 100 行</option>
+			<option value="300" selected>最后 300 行</option>
+			<option value="800">最后 800 行</option>
+			<option value="2000">最后 2000 行</option>
+		</select>
+
+		<label><b><%:自动刷新：%></b></label>
+		<select id="sl_interval">
+			<option value="0">关闭</option>
+			<option value="1">1 秒</option>
+			<option value="3">3 秒</option>
+			<option value="5" selected>5 秒</option>
+			<option value="8">8 秒</option>
+			<option value="20">20 秒</option>
+			<option value="60">60 秒</option>
+		</select>
+
+		<input id="sl_kw" type="text" placeholder="前端筛选关键词..." style="width:150px;" />
+		<button type="button" class="cbi-button cbi-button-action" onclick="loadClients()"><%:立即刷新%></button>
+		<button type="button" class="cbi-button cbi-button-reset" onclick="clearCurrentLog()"><%:清空该日志%></button>
+		<span id="sl_size" style="display:inline-block;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:bold;">当前大小：--</span>
+		<span id="sl_updated" style="font-size:12px;color:#64748b;"></span>
+	</div>
+
+	<pre id="sl_viewer" style="background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px;min-height:360px;max-height:620px;overflow:auto;font-family:Consolas,monospace;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-all;">正在加载客户端列表...</pre>
+</div>
+
+<script type="text/javascript">//<![CDATA[
+var slClients = [];
+var slRawText = '';
+var slTimer = null;
+var slBusy = false;
+
+function formatNow() {
+	var d = new Date();
+	var p = function(n) { return n < 10 ? '0' + n : '' + n; };
+	return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function formatBytes(b) {
+	b = Number(b) || 0;
+	if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + ' Gbyte';
+	if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' Mbyte';
+	if (b >= 1024) return (b / 1024).toFixed(1) + ' Kbyte';
+	return b + ' Byte';
+}
+
+function loadClients() {
+	XHR.get('<%=url("admin/services/syslog_server/api_clients")%>', null, function(x, data) {
+		var cSel = document.getElementById('sl_client');
+		var fSel = document.getElementById('sl_file');
+		if (!data || !data.clients || data.clients.length === 0) {
+			cSel.innerHTML = '<option value="">暂无客户端日志</option>';
+			fSel.innerHTML = '';
+			document.getElementById('sl_viewer').textContent = '硬盘（' + (data ? data.disk_dir : '') + '）和内存（' + (data ? data.tmp_dir : '') + '）下暂无任何客户端日志。';
+			return;
+		}
+		slClients = data.clients;
+		var prevKey = cSel.value;
+		cSel.innerHTML = '';
+		for (var i = 0; i < slClients.length; i++) {
+			var c = slClients[i];
+			var key = c.storage + '|' + c.name;
+			var opt = document.createElement('option');
+			opt.value = key;
+			var tag = (c.storage === 'tmp') ? '[内存/TMP]' : '[硬盘]';
+			opt.textContent = tag + ' ' + c.name + ' (' + c.used + ', ' + c.files.length + '个文件)';
+			if (key === prevKey) opt.selected = true;
+			cSel.appendChild(opt);
+		}
+		onClientChange();
+	});
+}
+
+function getSelectedClientObj() {
+	var key = document.getElementById('sl_client').value;
+	for (var i = 0; i < slClients.length; i++) {
+		if ((slClients[i].storage + '|' + slClients[i].name) === key) return slClients[i];
+	}
+	return null;
+}
+
+function onClientChange() {
+	var c = getSelectedClientObj();
+	var fSel = document.getElementById('sl_file');
+	var prevFile = fSel.value;
+	fSel.innerHTML = '';
+	if (c && c.files) {
+		for (var j = 0; j < c.files.length; j++) {
+			var opt = document.createElement('option');
+			opt.value = c.files[j];
+			opt.textContent = c.files[j];
+			if (c.files[j] === prevFile) opt.selected = true;
+			fSel.appendChild(opt);
+		}
+	}
+	loadLogContent(true);
+}
+
+function renderFiltered(forceScrollBottom) {
+	var kw = (document.getElementById('sl_kw').value || '').trim().toLowerCase();
+	var el = document.getElementById('sl_viewer');
+	var wasNearBottom = forceScrollBottom || (el.scrollHeight - el.scrollTop - el.clientHeight < 48);
+	if (!kw) {
+		el.textContent = slRawText || '（日志文件为空）';
+	} else {
+		var lines = (slRawText || '').split('\n');
+		var out = [];
+		for (var i = 0; i < lines.length; i++) {
+			if (lines[i].toLowerCase().indexOf(kw) >= 0) out.push(lines[i]);
+		}
+		el.textContent = out.length ? out.join('\n') : '（未匹配到包含「' + kw + '」的日志行）';
+	}
+	if (wasNearBottom) {
+		el.scrollTop = el.scrollHeight;
+	}
+}
+
+function loadLogContent(forceScrollBottom) {
+	var c = getSelectedClientObj();
+	var file = document.getElementById('sl_file').value;
+	var lines = document.getElementById('sl_lines').value;
+	if (!c || !file) {
+		document.getElementById('sl_viewer').textContent = '请选择客户端与日志文件。';
+		return;
+	}
+	if (slBusy) return;
+	slBusy = true;
+	var q = 'storage=' + encodeURIComponent(c.storage)
+		+ '&client=' + encodeURIComponent(c.name)
+		+ '&file=' + encodeURIComponent(file)
+		+ '&lines=' + encodeURIComponent(lines)
+		+ '&_=' + Date.now();
+	fetch('<%=url("admin/services/syslog_server/api_read")%>?' + q, { credentials: 'same-origin' })
+		.then(function(r) { return r.json(); })
+		.then(function(data) {
+			if (data && data.ok) {
+				slRawText = data.content || '';
+				renderFiltered(Boolean(forceScrollBottom));
+				var sizeText = '当前日志：' + formatBytes(data.file_bytes);
+				if (c.storage === 'tmp' && data.dir_bytes) {
+					sizeText += '（内存目录共 ' + formatBytes(data.dir_bytes) + '）';
+				}
+				document.getElementById('sl_size').textContent = sizeText;
+				document.getElementById('sl_updated').textContent = '更新于 ' + formatNow();
+			} else {
+				document.getElementById('sl_viewer').textContent = (data && data.error) ? data.error : '读取失败';
+			}
+		})
+		.catch(function(err) {
+			document.getElementById('sl_viewer').textContent = '请求异常：' + err;
+		})
+		.then(function() { slBusy = false; });
+}
+
+function resetAutoRefresh() {
+	if (slTimer) {
+		clearInterval(slTimer);
+		slTimer = null;
+	}
+	var sec = parseInt(document.getElementById('sl_interval').value, 10) || 0;
+	try { localStorage.setItem('sl_auto_refresh_sec', String(sec)); } catch (e) {}
+	if (sec > 0) {
+		slTimer = setInterval(function() {
+			loadLogContent(false);
+		}, sec * 1000);
+	}
+}
+
+function clearCurrentLog() {
+	var c = getSelectedClientObj();
+	var file = document.getElementById('sl_file').value;
+	if (!c || !file) return;
+	if (!confirm('确认清空 ' + c.name + '/' + file + ' 的内容吗？')) return;
+	XHR.get('<%=url("admin/services/syslog_server/api_clear")%>', {
+		storage: c.storage,
+		client: c.name,
+		file: file
+	}, function() { loadLogContent(true); });
+}
+
+(function init() {
+	try {
+		var saved = localStorage.getItem('sl_auto_refresh_sec');
+		if (saved !== null) {
+			var sel = document.getElementById('sl_interval');
+			for (var i = 0; i < sel.options.length; i++) {
+				if (sel.options[i].value === saved) { sel.value = saved; break; }
+			}
+		}
+	} catch (e) {}
+	document.getElementById('sl_client').onchange = onClientChange;
+	document.getElementById('sl_file').onchange = function() { loadLogContent(true); };
+	document.getElementById('sl_lines').onchange = function() { loadLogContent(true); };
+	document.getElementById('sl_interval').onchange = resetAutoRefresh;
+	document.getElementById('sl_kw').oninput = function() { renderFiltered(false); };
+	loadClients();
+	resetAutoRefresh();
+})();
+//]]></script>
+<%+footer%>
